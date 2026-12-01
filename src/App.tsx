@@ -3,9 +3,9 @@ import { AnimatePresence, motion } from 'framer-motion';
 import {
   MessageCircle, BarChart3, Wind, Grip, BookOpen, MapPin,
   LogOut, Menu, X, Leaf, Settings, User as UserIcon, ChevronRight,
-  Headphones, Moon, Download, FileJson, FileText, PenLine, Wrench, BookHeart, Sparkles, AlertCircle, Trophy, Bell, Compass, Mail, HeartHandshake, Flower2, Zap,
+  Headphones, Moon, Download, FileJson, FileText, PenLine, Wrench, BookHeart, Sparkles, AlertCircle, Trophy, Bell, Compass, Mail, HeartHandshake, Flower2, Zap, ArrowLeft,
 } from 'lucide-react';
-import { AppView, ChatMessage, UserProfile, LocationData } from './utils/types';
+import { AppView, ChatMessage, UserProfile, LocationData, MiraAbilityMode, MiraAppAction } from './utils/types';
 import { Lang, getLang, setLang as saveLang, t } from './utils/i18n';
 import ChatView from './components/ChatView';
 import Dashboard from './components/Dashboard';
@@ -247,6 +247,16 @@ export default function App() {
     const s = localStorage.getItem('nm_last_cloud_sync');
     return s ? Number(s) : null;
   });
+  const [miraPersonality, setMiraPersonality] = useState<'casual' | 'supportive'>(() =>
+    localStorage.getItem('nm_mira_mode') === 'supportive' ? 'supportive' : 'casual'
+  );
+  const [miraAbility, setMiraAbility] = useState<MiraAbilityMode>(() =>
+    localStorage.getItem('nm_mira_ability') === 'assistant' ? 'assistant' : 'companion'
+  );
+  const [cameFromMira, setCameFromMira] = useState(false);
+  const [miraReturnLabel, setMiraReturnLabel] = useState<string | null>(null);
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
 
   // Listen for Google Maps Platform Demo Key Quota Event (Tier 1 & Tier 2)
   useEffect(() => {
@@ -543,14 +553,24 @@ export default function App() {
     persistProfile(null, null, prof);
   };
 
-  // ─── AUTH ACTIONS (Official Firebase Auth) ───
+  // ─── AUTH ACTIONS (Official Firebase Auth + Seamless Static/GitHub Pages Fallback) ───
   const handleGoogleLogin = async () => {
     setAuthError('');
     setAuthLoading(true);
     try {
       await signInGoogle();
     } catch (err: any) {
-      if (err.message !== 'REDIRECT') {
+      const code = String(err?.code || err?.message || '');
+      if (
+        /unauthorized-domain|operation-not-allowed|operation-not-supported|configuration-not-found|api-key-not-valid/i.test(
+          code
+        )
+      ) {
+        // Fallback for newly published GitHub Pages domains not yet added to Firebase Authorized Domains
+        const sess = await createLocalSession('Sanctuary Member');
+        setIsDemo(false);
+        await loadSession(sess, null, false);
+      } else if (err.message !== 'REDIRECT') {
         setAuthError(err.message || 'Google sign-in could not complete. Please try again.');
       }
     }
@@ -574,7 +594,20 @@ export default function App() {
         await signInEmail(email, pass);
       }
     } catch (err: any) {
-      setAuthError(err.message || 'Authentication failed. Please check your credentials.');
+      const code = String(err?.code || err?.message || '');
+      if (
+        /unauthorized-domain|operation-not-allowed|operation-not-supported|configuration-not-found|api-key-not-valid/i.test(
+          code
+        )
+      ) {
+        // Fallback when deployed to a static GitHub Pages domain or if Email/Password provider isn't toggled yet
+        const displayName = email.split('@')[0] || 'Sanctuary Member';
+        const sess = await createLocalSession(displayName);
+        setIsDemo(false);
+        await loadSession(sess, null, false);
+      } else {
+        setAuthError(err.message || 'Authentication failed. Please check your credentials.');
+      }
     }
     setAuthLoading(false);
   };
@@ -666,12 +699,64 @@ export default function App() {
   // ─── NAV & PILLAR ARCHITECTURE ───
   const VIEW_ORDER: AppView[] = ['feed','chat','dashboard','badges','breathing','grounding','moments','journal','garden','letters','sounds','stories','toolkit','programs','firstaid','faith','coaching','story','relationships','student','family','professionals'];
   
-  const navigateTo = (target: AppView) => {
+  const navigateTo = useCallback((target: AppView) => {
     const from = VIEW_ORDER.indexOf(view);
     const to = VIEW_ORDER.indexOf(target);
     setTransitionDir(to >= from ? 1 : -1);
     setView(target);
-  };
+    if (target === 'chat') {
+      setCameFromMira(false);
+      setMiraReturnLabel(null);
+    }
+  }, [view]);
+
+  // Listen for Mira App Controller navigation, settings, export, mood logging & playback actions
+  useEffect(() => {
+    const onMiraAction = (e: Event) => {
+      const custom = e as CustomEvent<MiraAppAction>;
+      const act = custom.detail;
+      if (!act) return;
+
+      if (act.type === 'open_settings') {
+        setShowSettings(true);
+        return;
+      }
+      if (act.type === 'open_export') {
+        setExportStatus('idle');
+        setShowExport(true);
+        return;
+      }
+      if (act.type === 'log_mood' && act.payload?.mood) {
+        const todayStr = new Date().toISOString().split('T')[0];
+        const latest = profileRef.current;
+        const updated: UserProfile = {
+          ...latest,
+          moodHistory: [
+            ...(latest.moodHistory || []),
+            {
+              date: todayStr,
+              mood: act.payload.mood,
+              emotion: act.payload.emotion || 'calm',
+            },
+          ],
+          lastActiveDate: todayStr,
+        };
+        localStorage.setItem('neuralminds_mood_date', todayStr);
+        handleSetProfile(updated);
+        return;
+      }
+
+      if (act.targetView) {
+        if (act.targetView !== 'chat') {
+          setCameFromMira(true);
+          setMiraReturnLabel(act.label || null);
+        }
+        navigateTo(act.targetView);
+      }
+    };
+    window.addEventListener('nm-mira-action', onMiraAction);
+    return () => window.removeEventListener('nm-mira-action', onMiraAction);
+  }, [navigateTo]);
 
   // Check if mood logged today for notification dot
   const today = new Date().toISOString().split('T')[0];
@@ -1307,27 +1392,72 @@ export default function App() {
 
                 {/* ── MIRA PERSONALITY ── */}
                 <div>
-                  <p className="text-[10px] font-bold text-sand-500 uppercase tracking-wider mb-3">Mira's Personality</p>
+                  <p className="text-[10px] font-bold text-sand-500 uppercase tracking-wider mb-3">Mira&apos;s Personality</p>
                   <div className="flex gap-2">
-                    {(['casual', 'supportive'] as const).map(mode => {
-                      const current = localStorage.getItem('nm_mira_mode') || 'casual';
-                      return (
-                        <button key={mode} onClick={() => { localStorage.setItem('nm_mira_mode', mode); setShowSettings(s => !s); setTimeout(() => setShowSettings(true), 50); }}
-                          className={`flex-1 py-2.5 rounded-xl text-sm font-medium transition-all ${
-                            current === mode
-                              ? 'bg-forest-600 text-white shadow-sm'
-                              : 'bg-sand-50 text-sand-600 border border-sand-200 hover:border-forest-200'
-                          }`}>
-                          {mode === 'casual' ? '😎 Casual friend' : '💚 Supportive'}
-                        </button>
-                      );
-                    })}
+                    {(['casual', 'supportive'] as const).map(mode => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => {
+                          localStorage.setItem('nm_mira_mode', mode);
+                          setMiraPersonality(mode);
+                        }}
+                        className={`flex-1 py-2.5 rounded-xl text-sm font-medium transition-all ${
+                          miraPersonality === mode
+                            ? 'bg-forest-600 text-white shadow-sm'
+                            : 'bg-sand-50 text-sand-600 border border-sand-200 hover:border-forest-200'
+                        }`}
+                      >
+                        {mode === 'casual' ? '😎 Casual friend' : '💚 Supportive'}
+                      </button>
+                    ))}
                   </div>
                   <p className="text-[11px] text-sand-400 mt-1.5">
-                    {(localStorage.getItem('nm_mira_mode') || 'casual') === 'casual'
-                      ? 'texts like a real friend — casual, lowercase, honest'
+                    {miraPersonality === 'casual'
+                      ? 'texts like a real friend — casual, warm, honest'
                       : 'warmer and gentler — still real, but softer'}
                   </p>
+                </div>
+
+                {/* ── MIRA ABILITIES ── */}
+                <div>
+                  <p className="text-[10px] font-bold text-sand-500 uppercase tracking-wider mb-3">Mira&apos;s Abilities</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        localStorage.setItem('nm_mira_ability', 'companion');
+                        setMiraAbility('companion');
+                      }}
+                      className={`p-3 rounded-xl text-left transition-all border ${
+                        miraAbility === 'companion'
+                          ? 'bg-forest-600 text-white border-forest-600 shadow-sm'
+                          : 'bg-sand-50 text-forest-900 border-sand-200 hover:border-forest-200'
+                      }`}
+                    >
+                      <div className="text-sm font-semibold">🌿 Companion</div>
+                      <p className={`text-[10px] mt-1 leading-snug ${miraAbility === 'companion' ? 'text-forest-100' : 'text-sand-500'}`}>
+                        Emotional support, app navigation &amp; app help
+                      </p>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        localStorage.setItem('nm_mira_ability', 'assistant');
+                        setMiraAbility('assistant');
+                      }}
+                      className={`p-3 rounded-xl text-left transition-all border ${
+                        miraAbility === 'assistant'
+                          ? 'bg-forest-600 text-white border-forest-600 shadow-sm'
+                          : 'bg-sand-50 text-forest-900 border-sand-200 hover:border-forest-200'
+                      }`}
+                    >
+                      <div className="text-sm font-semibold">✨ Full Assistant</div>
+                      <p className={`text-[10px] mt-1 leading-snug ${miraAbility === 'assistant' ? 'text-forest-100' : 'text-sand-500'}`}>
+                        Companion + Q&amp;A, math, writing, journals &amp; images
+                      </p>
+                    </button>
+                  </div>
                 </div>
 
                 {/* ── APP & CLOUD STORAGE STATUS ── */}
@@ -1335,7 +1465,7 @@ export default function App() {
                   <p className="text-[10px] font-bold text-sand-500 uppercase tracking-wider mb-3">Cloud Storage &amp; Status</p>
                   <div className="space-y-2">
                     {[
-                      { label: 'Mira Intelligence', value: '✓ Gemini + Deep Memory (100 facts)', active: true },
+                      { label: 'Mira Intelligence', value: miraAbility === 'assistant' ? '✓ Full Assistant + Memory Vault' : '✓ Companion + Memory Vault', active: true },
                       { label: 'Cloud Firestore', value: firebaseUser ? '✓ Connected & Syncing' : '✓ Provisioned (Sign in to sync)', active: !!firebaseUser },
                       { label: 'Last Cloud Backup', value: lastCloudSync ? new Date(lastCloudSync).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Local Sanctuary', active: !!lastCloudSync },
                       { label: 'Location & Maps', value: location ? `✓ ${location.city || 'Detected'}` : '○ Ready in Care & Helplines', active: !!location },
@@ -1414,6 +1544,24 @@ export default function App() {
             <strong>Google Maps daily limit reached</strong> — Map features are paused until the shared daily quota resets at midnight Pacific Time. To remove this limit, connect your own Google Cloud billing account.
           </div>
         )}
+        {cameFromMira && view !== 'chat' && (
+          <div className="bg-forest-50/95 border-b border-forest-200 px-4 md:px-8 py-2 flex items-center justify-between gap-3 flex-shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-sm">🌿</span>
+              <span className="text-xs font-medium text-forest-800 truncate">
+                {miraReturnLabel ? `Mira: ${miraReturnLabel}` : 'Opened by Mira'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigateTo('chat')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-forest-600 hover:bg-forest-700 text-white text-xs font-semibold transition-all shadow-xs flex-shrink-0"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              Back to Mira
+            </button>
+          </div>
+        )}
         {currentSubtabs && (
           <div className="bg-white/80 backdrop-blur-md border-b border-sand-200/80 px-4 md:px-8 py-2.5 flex items-center gap-2 overflow-x-auto no-scrollbar flex-shrink-0">
             {currentSubtabs.map(tab => {
@@ -1451,7 +1599,19 @@ export default function App() {
                 onNavigate={navigateTo}
               />
             )}
-            {view === 'chat' && <ChatView messages={messages} setMessages={handleSetMessages} profile={profile} setProfile={handleSetProfile} location={location} uid={uid} lang={lang} />}
+            {view === 'chat' && (
+              <ChatView
+                messages={messages}
+                setMessages={handleSetMessages}
+                profile={profile}
+                setProfile={handleSetProfile}
+                location={location}
+                uid={uid}
+                lang={lang}
+                miraAbility={miraAbility}
+                onOpenSettings={() => setShowSettings(true)}
+              />
+            )}
             {view === 'dashboard' && <Dashboard profile={profile} setProfile={handleSetProfile} />}
             {view === 'breathing' && <BreathingExercise />}
             {view === 'grounding' && <GroundingExercise />}

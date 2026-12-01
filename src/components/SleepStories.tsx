@@ -2,6 +2,8 @@ import { useState, useRef, useEffect, useCallback } from 'react';
 import { motion } from 'framer-motion';
 import { Moon, RefreshCw, Pause, Play, CloudRain, Sparkles } from 'lucide-react';
 import { GROQ_API_KEY, hasValidGroqKey } from '../utils/constants';
+import { consumePendingMiraAction } from '../utils/appController';
+import { MiraAppAction } from '../utils/types';
 
 const STORY_THEMES = [
   {
@@ -135,7 +137,13 @@ function createSleepRainBacking(): { stop: () => void } | null {
   }
 }
 
-export default function SleepStories({ embedded = false }: { embedded?: boolean } = {}) {
+export default function SleepStories({
+  embedded = false,
+  initialThemeId = null,
+}: {
+  embedded?: boolean;
+  initialThemeId?: string | null;
+} = {}) {
   const [selectedTheme, setSelectedTheme] = useState<typeof STORY_THEMES[0] | null>(null);
   const [story, setStory] = useState('');
   const [loading, setLoading] = useState(false);
@@ -193,7 +201,7 @@ export default function SleepStories({ embedded = false }: { embedded?: boolean 
     return () => clearInterval(keepAlive);
   }, [speaking, speechPaused]);
 
-  const generateStory = async (theme: typeof STORY_THEMES[0], forceAiWeave: boolean = false) => {
+  const generateStory = useCallback(async (theme: typeof STORY_THEMES[0], forceAiWeave: boolean = false) => {
     if (abortRef.current) abortRef.current.abort();
     const thisAbort = new AbortController();
     abortRef.current = thisAbort;
@@ -212,20 +220,23 @@ export default function SleepStories({ embedded = false }: { embedded?: boolean 
     setStory('');
 
     try {
-      // 1. Try Server-Side Gemini (/api/mira/story)
-      const res = await fetch('/api/mira/story', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ themeName: theme.name, prompt: theme.prompt }),
-        signal: thisAbort.signal,
-      });
+      // 1. Try Server-Side Gemini (/api/mira/story) when not on a static GitHub Pages host
+      const isStaticHost = typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
+      if (!isStaticHost) {
+        const res = await fetch('/api/mira/story', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ themeName: theme.name, prompt: theme.prompt }),
+          signal: thisAbort.signal,
+        });
 
-      if (res.ok && !thisAbort.signal.aborted) {
-        const data = await res.json();
-        if (data.story && mountedRef.current) {
-          setStory(data.story.replace(/^["']|["']$/g, '').trim());
-          setLoading(false);
-          return;
+        if (res.ok && res.headers.get('content-type')?.includes('application/json') && !thisAbort.signal.aborted) {
+          const data = await res.json();
+          if (data.story && mountedRef.current) {
+            setStory(data.story.replace(/^["']|["']$/g, '').trim());
+            setLoading(false);
+            return;
+          }
         }
       }
 
@@ -267,7 +278,43 @@ export default function SleepStories({ embedded = false }: { embedded?: boolean 
       setStory(CURATED_STORIES[theme.id] || CURATED_STORIES.forest);
       setLoading(false);
     }
-  };
+  }, [stopSpeech]);
+
+  const resolveThemeById = useCallback((rawId?: string | null) => {
+    if (!rawId) return null;
+    const normalized =
+      rawId === 'cabin' ? 'mountain' : rawId === 'stargazing' ? 'clouds' : rawId;
+    return STORY_THEMES.find((t) => t.id === normalized) || null;
+  }, []);
+
+  useEffect(() => {
+    const found = resolveThemeById(initialThemeId);
+    if (found) {
+      generateStory(found, false);
+    }
+  }, [initialThemeId, generateStory, resolveThemeById]);
+
+  useEffect(() => {
+    const pending = consumePendingMiraAction('stories');
+    if (pending?.payload?.storyThemeId) {
+      const found = resolveThemeById(pending.payload.storyThemeId);
+      if (found) generateStory(found, false);
+    }
+    const onMiraEvent = (e: Event) => {
+      const custom = e as CustomEvent<MiraAppAction>;
+      if (
+        custom.detail &&
+        (custom.detail.targetView === 'stories' || custom.detail.type === 'open_story') &&
+        custom.detail.payload?.storyThemeId
+      ) {
+        consumePendingMiraAction('stories');
+        const found = resolveThemeById(custom.detail.payload.storyThemeId);
+        if (found) generateStory(found, false);
+      }
+    };
+    window.addEventListener('nm-mira-action', onMiraEvent);
+    return () => window.removeEventListener('nm-mira-action', onMiraEvent);
+  }, [generateStory, resolveThemeById]);
 
   const startSpeech = () => {
     if (!story || !window.speechSynthesis) return;

@@ -1,3 +1,44 @@
+export type MiraAbilityMode = 'companion' | 'assistant';
+
+export interface JournalDraft {
+  title: string;
+  content: string;
+  saved?: boolean;
+  discarded?: boolean;
+}
+
+export interface MiraAppAction {
+  id: string;
+  type:
+    | 'play_music'
+    | 'play_sound'
+    | 'play_preset'
+    | 'open_story'
+    | 'start_breathing'
+    | 'navigate'
+    | 'open_settings'
+    | 'open_export'
+    | 'log_mood'
+    | 'draft_journal';
+  label: string;
+  subtitle?: string;
+  emoji: string;
+  targetView: AppView;
+  payload?: {
+    trackId?: string;
+    channelId?: string;
+    presetId?: string;
+    storyThemeId?: string;
+    breathingPatternIdx?: number;
+    careFilter?: 'all' | 'hospital' | 'clinic' | 'mental_health';
+    autoStart?: boolean;
+    mood?: number;
+    emotion?: string;
+    journalTitle?: string;
+    journalContent?: string;
+  };
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -5,6 +46,16 @@ export interface ChatMessage {
   timestamp: number;
   emotion?: string;
   riskLevel?: 'low' | 'moderate' | 'high' | 'critical';
+  actions?: MiraAppAction[];
+  executedAction?: MiraAppAction;
+  executedActions?: MiraAppAction[];
+  journalDraft?: JournalDraft;
+  imageAttachmentNote?: string;
+  isError?: boolean;
+  retryPayload?: {
+    text: string;
+    image?: { mimeType: string; data: string; name: string };
+  };
 }
 
 export type MiraFactCategory = 'problem' | 'person' | 'goal' | 'event' | 'mood' | 'trigger' | 'win' | 'preference' | 'detail';

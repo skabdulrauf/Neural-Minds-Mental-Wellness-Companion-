@@ -303,11 +303,86 @@ export interface ActiveChannelHandle {
   stop: () => void;
 }
 
+export interface FrequencyBandMetrics {
+  bass: number;     // 0..1 normalized sub-bass & bass energy
+  mid: number;      // 0..1 normalized mid-range energy
+  treble: number;   // 0..1 normalized high harmonic energy
+  rms: number;      // 0..1 overall RMS energy
+  dominantHz: number; // Estimated peak frequency in Hz
+}
+
+export function computeFrequencyBandMetrics(
+  freqData: Uint8Array,
+  sampleRate = 44100,
+  fftSize = 256
+): FrequencyBandMetrics {
+  const binCount = freqData.length;
+  if (binCount === 0) {
+    return { bass: 0, mid: 0, treble: 0, rms: 0, dominantHz: 0 };
+  }
+
+  let bassSum = 0;
+  let bassBins = 0;
+  let midSum = 0;
+  let midBins = 0;
+  let trebleSum = 0;
+  let trebleBins = 0;
+  let sqSum = 0;
+  let maxVal = 0;
+  let maxBin = 0;
+
+  const bassEnd = Math.max(2, Math.floor(binCount * 0.16));
+  const midEnd = Math.max(bassEnd + 2, Math.floor(binCount * 0.55));
+
+  for (let i = 0; i < binCount; i++) {
+    const v = freqData[i] / 255;
+    sqSum += v * v;
+    if (freqData[i] > maxVal && i > 0) {
+      maxVal = freqData[i];
+      maxBin = i;
+    }
+    if (i < bassEnd) {
+      bassSum += v;
+      bassBins++;
+    } else if (i < midEnd) {
+      midSum += v;
+      midBins++;
+    } else {
+      trebleSum += v;
+      trebleBins++;
+    }
+  }
+
+  const binHz = sampleRate / fftSize;
+  const dominantHz = maxVal > 8 ? Math.round(maxBin * binHz) : 0;
+
+  return {
+    bass: bassBins > 0 ? Math.min(1, bassSum / bassBins) : 0,
+    mid: midBins > 0 ? Math.min(1, midSum / midBins) : 0,
+    treble: trebleBins > 0 ? Math.min(1, trebleSum / trebleBins) : 0,
+    rms: Math.min(1, Math.sqrt(sqSum / binCount)),
+    dominantHz,
+  };
+}
+
+/**
+ * Computes a smooth perceptual audio gain multiplier (0..1) during the sleep timer's fade-out window.
+ */
+export function computeSleepFadeGain(timeLeftSeconds: number, fadeWindowSeconds = 30): number {
+  if (timeLeftSeconds <= 0) return 0;
+  const safeWindow = Math.max(1, fadeWindowSeconds);
+  if (timeLeftSeconds >= safeWindow) return 1;
+  const linearRatio = timeLeftSeconds / safeWindow;
+  // Equal-power / perceptual curve so volume tapers smoothly to silence
+  return Math.max(0, Math.min(1, Number(Math.pow(linearRatio, 1.35).toFixed(4))));
+}
+
 export class SanctuaryAudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
   private masterVolume = 0.85;
+  private sleepFadeMultiplier = 1;
   private activeChannels: Record<string, ActiveChannelHandle> = {};
   private musicTimer: ReturnType<typeof setInterval> | null = null;
   private musicAudioEl: HTMLAudioElement | null = null;
@@ -320,9 +395,9 @@ export class SanctuaryAudioEngine {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       this.ctx = new AudioCtx();
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = this.masterVolume;
+      this.masterGain.gain.value = this.masterVolume * this.sleepFadeMultiplier;
       this.analyser = this.ctx.createAnalyser();
-      this.analyser.fftSize = 128;
+      this.analyser.fftSize = 256;
       this.analyser.smoothingTimeConstant = 0.82;
       this.masterGain.connect(this.analyser);
       this.analyser.connect(this.ctx.destination);
@@ -339,15 +414,39 @@ export class SanctuaryAudioEngine {
     return true;
   }
 
-  public setMasterVolume(val: number) {
-    this.masterVolume = Math.max(0, Math.min(1, val));
-    if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(this.masterVolume, this.ctx.currentTime, 0.05);
+  public getTimeDomainData(targetArray: Uint8Array<ArrayBuffer>): boolean {
+    if (!this.analyser || !this.ctx || this.ctx.state !== 'running') return false;
+    this.analyser.getByteTimeDomainData(targetArray);
+    return true;
+  }
+
+  public getSampleRate(): number {
+    return this.ctx?.sampleRate || 44100;
+  }
+
+  private applyEffectiveGain() {
+    const effectiveMaster = this.masterVolume * this.sleepFadeMultiplier;
+    if (this.masterGain && this.ctx && this.ctx.state !== 'closed') {
+      this.masterGain.gain.setTargetAtTime(effectiveMaster, this.ctx.currentTime, 0.12);
     }
     Object.values(this.activeChannels).forEach((ch) => ch.setVolume(ch.volume));
     if (this.musicAudioEl) {
-      this.musicAudioEl.volume = this.musicVolume * this.masterVolume * 0.35;
+      this.musicAudioEl.volume = Math.max(0, Math.min(1, this.musicVolume * effectiveMaster * 0.35));
     }
+  }
+
+  public setMasterVolume(val: number) {
+    this.masterVolume = Math.max(0, Math.min(1, val));
+    this.applyEffectiveGain();
+  }
+
+  public setSleepFadeMultiplier(mult: number) {
+    this.sleepFadeMultiplier = Math.max(0, Math.min(1, mult));
+    this.applyEffectiveGain();
+  }
+
+  public getSleepFadeMultiplier(): number {
+    return this.sleepFadeMultiplier;
   }
 
   public startChannel(def: SoundChannelDef, initialVolume = 0.6): ActiveChannelHandle {
@@ -371,7 +470,7 @@ export class SanctuaryAudioEngine {
         htmlAudio = new Audio(def.audioUrl);
         htmlAudio.crossOrigin = 'anonymous';
         htmlAudio.loop = true;
-        htmlAudio.volume = Math.min(1, initialVolume * this.masterVolume * 0.75);
+        htmlAudio.volume = Math.min(1, initialVolume * this.masterVolume * this.sleepFadeMultiplier * 0.75);
         htmlAudio.play().catch(() => {
           // Synthesized acoustic layer below guarantees uninterrupted audio even if stream is blocked
         });
@@ -390,7 +489,7 @@ export class SanctuaryAudioEngine {
           channelGain.gain.setTargetAtTime(v * 0.55, this.ctx.currentTime, 0.06);
         }
         if (htmlAudio) {
-          htmlAudio.volume = Math.max(0, Math.min(1, v * this.masterVolume * 0.75));
+          htmlAudio.volume = Math.max(0, Math.min(1, v * this.masterVolume * this.sleepFadeMultiplier * 0.75));
         }
       },
       stop: () => {
@@ -728,4 +827,34 @@ export class SanctuaryAudioEngine {
       sources.push(oscL, oscR);
     }
   }
+
+  public getActiveChannelMap(): Record<string, boolean> {
+    const res: Record<string, boolean> = {};
+    for (const id of Object.keys(this.activeChannels)) {
+      res[id] = true;
+    }
+    return res;
+  }
+
+  public getActiveChannelVolumes(): Record<string, number> {
+    const res: Record<string, number> = {};
+    for (const [id, handle] of Object.entries(this.activeChannels)) {
+      res[id] = handle.volume;
+    }
+    return res;
+  }
+
+  public getActiveMusicId(): string | null {
+    return this.activeMusicId;
+  }
 }
+
+let sharedSanctuaryAudioEngine: SanctuaryAudioEngine | null = null;
+
+export function getSharedSanctuaryAudioEngine(): SanctuaryAudioEngine {
+  if (!sharedSanctuaryAudioEngine) {
+    sharedSanctuaryAudioEngine = new SanctuaryAudioEngine();
+  }
+  return sharedSanctuaryAudioEngine;
+}
+

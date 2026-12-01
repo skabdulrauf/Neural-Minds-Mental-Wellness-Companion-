@@ -1,6 +1,9 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion } from 'framer-motion';
 import { Play, Pause, RotateCcw, ChevronRight, Volume2, VolumeX, Sparkles } from 'lucide-react';
+import { consumePendingMiraAction } from '../utils/appController';
+import { getSharedSanctuaryAudioEngine } from '../utils/soundEngine';
+import { MiraAppAction } from '../utils/types';
 
 interface Technique {
   id: string;
@@ -146,6 +149,7 @@ export default function BreathingExercise() {
 
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const ambientSynthRef = useRef<{ stop: () => void; setPaused: (p: boolean) => void } | null>(null);
+  const techIdxRef = useRef(0);
   const phaseRef = useRef(0);
   const countRef = useRef(0);
   const breathRef = useRef(0);
@@ -153,6 +157,7 @@ export default function BreathingExercise() {
   const mountedRef = useRef(true);
 
   const tech = TECHNIQUES[techIdx];
+  techIdxRef.current = techIdx;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -177,6 +182,7 @@ export default function BreathingExercise() {
 
   const tickSecond = useCallback(() => {
     if (!mountedRef.current) return;
+    const currentTech = TECHNIQUES[techIdxRef.current] || TECHNIQUES[0];
     elapsedRef.current++;
     setElapsed(elapsedRef.current);
     countRef.current--;
@@ -184,11 +190,11 @@ export default function BreathingExercise() {
 
     if (countRef.current <= 0) {
       let nextPhase = phaseRef.current + 1;
-      if (nextPhase >= tech.phases.length) {
+      if (nextPhase >= currentTech.phases.length) {
         nextPhase = 0;
         breathRef.current++;
         setBreathCount(breathRef.current);
-        if (breathRef.current > tech.totalBreaths) {
+        if (breathRef.current > currentTech.totalBreaths) {
           if (intervalRef.current) clearInterval(intervalRef.current);
           intervalRef.current = null;
           setPlaying(false);
@@ -198,17 +204,25 @@ export default function BreathingExercise() {
         }
       }
       phaseRef.current = nextPhase;
-      countRef.current = tech.phases[nextPhase].seconds;
+      countRef.current = currentTech.phases[nextPhase].seconds;
       setPhaseIdx(nextPhase);
       setCounter(countRef.current);
     }
-  }, [tech, stopAmbient]);
+  }, [stopAmbient]);
 
-  const startSession = (overrideTechIdx?: number) => {
-    const activeTech = overrideTechIdx !== undefined ? TECHNIQUES[overrideTechIdx] : tech;
-    if (overrideTechIdx !== undefined) setTechIdx(overrideTechIdx);
+  const startSession = (overrideTechIdx?: number, overrideAmbientId?: string) => {
+    const resolvedIdx =
+      overrideTechIdx !== undefined && overrideTechIdx >= 0 && overrideTechIdx < TECHNIQUES.length
+        ? overrideTechIdx
+        : techIdxRef.current;
+    const activeTech = TECHNIQUES[resolvedIdx];
+    techIdxRef.current = resolvedIdx;
+    setTechIdx(resolvedIdx);
     if (beforeMood === null) setBeforeMood(3);
     if (intervalRef.current) clearInterval(intervalRef.current);
+
+    const chosenAmbient = overrideAmbientId ?? ambient;
+    if (overrideAmbientId) setAmbient(overrideAmbientId);
 
     setState('active');
     phaseRef.current = 0;
@@ -220,10 +234,52 @@ export default function BreathingExercise() {
     setBreathCount(1);
     setElapsed(0);
     setPlaying(true);
-    if (ambient !== 'silent') startAmbient(ambient);
+    if (chosenAmbient !== 'silent') {
+      const sharedMap = getSharedSanctuaryAudioEngine().getActiveChannelMap();
+      const sharedAlreadyPlaying =
+        (chosenAmbient === 'rain' && sharedMap['rain_heavy']) ||
+        (chosenAmbient === 'bowl' && sharedMap['tibetan_bowl']) ||
+        (chosenAmbient === 'nature' && sharedMap['forest_wind']);
+      if (!sharedAlreadyPlaying) {
+        startAmbient(chosenAmbient);
+      }
+    }
 
     intervalRef.current = setInterval(tickSecond, 1000);
   };
+
+  useEffect(() => {
+    const pending = consumePendingMiraAction('breathing');
+    if (pending && pending.type === 'start_breathing') {
+      const idx = pending.payload?.breathingPatternIdx ?? 0;
+      const amb =
+        pending.payload?.channelId === 'rain_heavy'
+          ? 'rain'
+          : pending.payload?.channelId === 'tibetan_bowl'
+            ? 'bowl'
+            : pending.payload?.channelId === 'forest_wind'
+              ? 'nature'
+              : undefined;
+      startSession(idx, amb);
+    }
+    const onMiraEvent = (e: Event) => {
+      const custom = e as CustomEvent<MiraAppAction>;
+      if (custom.detail && custom.detail.targetView === 'breathing' && custom.detail.type === 'start_breathing') {
+        consumePendingMiraAction('breathing');
+        const amb =
+          custom.detail.payload?.channelId === 'rain_heavy'
+            ? 'rain'
+            : custom.detail.payload?.channelId === 'tibetan_bowl'
+              ? 'bowl'
+              : custom.detail.payload?.channelId === 'forest_wind'
+                ? 'nature'
+                : undefined;
+        startSession(custom.detail.payload?.breathingPatternIdx ?? 0, amb);
+      }
+    };
+    window.addEventListener('nm-mira-action', onMiraEvent);
+    return () => window.removeEventListener('nm-mira-action', onMiraEvent);
+  }, []);
 
   // Manual phase jump when user clicks an SVG phase arc or pill
   const jumpToPhase = (targetPhaseIdx: number) => {

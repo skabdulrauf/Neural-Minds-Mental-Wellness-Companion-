@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "leaflet/dist/leaflet.css";
+@import "katex/dist/katex.min.css";
 
 @theme {
   --color-warm-50: #fdf8f0;
@@ -240,3 +241,11 @@ button:focus-visible {
 textarea:focus {
   box-shadow: none !important;
 }
+
+.mira-markdown .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.5rem 0;
+  margin: 0.5rem 0;
+}
+

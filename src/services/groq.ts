@@ -451,34 +451,124 @@ function cleanKnowledgeResponse(text: string): string {
   return t;
 }
 
-export async function sendToGroq(
-  messages: ChatMessage[],
-  userMessage: string,
-  profile: UserProfile,
-  emotion: string,
-  lang: string = 'en',
-  ventMode: boolean = false
-): Promise<string> {
-  const memoryFacts = loadMiraMemory();
+let serverApiUnavailable =
+  typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
+
+export function isStaticHostMode(): boolean {
+  return serverApiUnavailable;
+}
+
+export interface StreamMiraChatParams {
+  messages: ChatMessage[];
+  userMessage: string;
+  profile: UserProfile;
+  emotion: string;
+  lang?: string;
+  ventMode?: boolean;
+  abilityMode?: 'companion' | 'assistant';
+  image?: { mimeType: string; data: string; name?: string } | null;
+  signal?: AbortSignal;
+  onDelta?: (deltaText: string, accumulatedText: string) => void;
+  onStatus?: (statusText: string) => void;
+}
+
+export interface StreamMiraChatResult {
+  reply: string;
+  toolCalls: Array<{ name: string; args: Record<string, any> }>;
+  crisisDetectedFromImage: boolean;
+  usedServer: boolean;
+  aborted?: boolean;
+}
+
+export async function streamMiraChat(params: StreamMiraChatParams): Promise<StreamMiraChatResult> {
+  const {
+    messages,
+    userMessage,
+    profile,
+    emotion,
+    lang = 'en',
+    ventMode = false,
+    abilityMode = 'companion',
+    image = null,
+    signal,
+    onDelta,
+    onStatus,
+  } = params;
+
+  const {
+    getSanctuarySummary,
+    mergeMiraFacts,
+    extractDeterministicFactsFromText,
+  } = await import('../utils/engagement');
+
+  // Always extract & merge deterministic memory facts on the client
+  const clientFacts = userMessage ? extractDeterministicFactsFromText(userMessage) : [];
+  const memoryFacts = clientFacts.length > 0 ? mergeMiraFacts(clientFacts) : loadMiraMemory();
   const profileWithMem: UserProfile = {
     ...profile,
     miraMemory: memoryFacts,
   };
 
-  // 1. Primary: Call Server-Side Gemini ('gemini-4-hydrogen') via /api/mira/chat
+  const handleStaticFallback = (): StreamMiraChatResult => {
+    if (image) {
+      return {
+        reply:
+          'Image scanning requires the full-stack NeuralMinds server and is not available in this static GitHub Pages version. Please run the app with the server enabled to scan photos or solve handwritten problems.',
+        toolCalls: [],
+        crisisDetectedFromImage: false,
+        usedServer: false,
+      };
+    }
+
+    const fallbackPrefix =
+      abilityMode === 'assistant'
+        ? 'Note: Full Assistant answers and live AI tools require the NeuralMinds server version (not available on static GitHub Pages). Here is my local offline response:\n\n'
+        : '';
+
+    const localReply = generateLocalMiraReply(userMessage, profileWithMem, messages, ventMode);
+    return {
+      reply: fallbackPrefix + localReply,
+      toolCalls: [],
+      crisisDetectedFromImage: false,
+      usedServer: false,
+    };
+  };
+
+  if (serverApiUnavailable) {
+    return handleStaticFallback();
+  }
+
+  const sanctuarySummary = getSanctuarySummary(profileWithMem);
+  const miraMode =
+    typeof localStorage !== 'undefined' ? localStorage.getItem('nm_mira_mode') || 'casual' : 'casual';
+
+  // 60-second client timeout for streaming, images, and math
+  const timeoutController = new AbortController();
+  const timeoutId = setTimeout(() => timeoutController.abort('TIMEOUT'), 60000);
+
+  const onExternalAbort = () => timeoutController.abort('USER_ABORT');
+  if (signal) {
+    if (signal.aborted) {
+      clearTimeout(timeoutId);
+      return { reply: '', toolCalls: [], crisisDetectedFromImage: false, usedServer: true, aborted: true };
+    }
+    signal.addEventListener('abort', onExternalAbort);
+  }
+
   try {
-    const { getSanctuarySummary, mergeMiraFacts } = await import('../utils/engagement');
-    const sanctuarySummary = getSanctuarySummary(profileWithMem);
-    const miraMode = typeof localStorage !== 'undefined' ? (localStorage.getItem('nm_mira_mode') || 'casual') : 'casual';
+    onStatus?.(image ? 'Scanning image...' : abilityMode === 'assistant' ? 'Thinking...' : 'Mira is replying...');
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 14000);
+    // Strip any image base64 or heavy fields from conversation history
+    const sanitizedHistory = messages.slice(-14).map((m) => ({
+      role: m.role,
+      content: m.imageAttachmentNote ? `${m.imageAttachmentNote}\n${m.content}`.trim() : m.content,
+    }));
 
-    const res = await fetch('/api/mira/chat', {
+    const res = await fetch('/api/mira/chat/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        messages: messages.slice(-16),
+        messages: sanitizedHistory,
         userMessage,
         profile: profileWithMem,
         emotion,
@@ -487,23 +577,216 @@ export async function sendToGroq(
         memoryFacts,
         sanctuarySummary,
         miraMode,
+        abilityMode,
+        image: image ? { mimeType: image.mimeType, data: image.data } : null,
       }),
-      signal: controller.signal,
+      signal: timeoutController.signal,
     });
 
-    clearTimeout(timeoutId);
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const isJson = contentType.includes('application/json');
+    const isEventStream = contentType.includes('text/event-stream');
 
-    if (res.ok) {
-      const data = await res.json();
+    if (!res.ok) {
+      let errCode = '';
+      let errMsg = '';
+
+      if (isJson) {
+        try {
+          const errJson = await res.json();
+          errCode = typeof errJson?.error === 'string' ? errJson.error : '';
+          errMsg = typeof errJson?.message === 'string' ? errJson.message : '';
+        } catch {
+          // Ignore invalid JSON body on error response; fall back to plain status message below
+        }
+      }
+
+      if (errCode === 'GEMINI_UNAVAILABLE') {
+        throw new Error(
+          'Mira cannot connect to the AI service right now because the server AI key is not configured yet. Please tap Retry once it is set.'
+        );
+      }
+      if (res.status === 413 || errCode === 'PAYLOAD_TOO_LARGE') {
+        throw new Error('That image is too large to send. Please try a smaller photo and tap Retry.');
+      }
+      if (res.status === 404 || res.status === 405) {
+        throw new Error(
+          'Mira’s chat server endpoint could not be reached right now. Please refresh the page or tap Retry.'
+        );
+      }
+      if (errMsg && !/unexpected token|not valid json|<!doctype|<html/i.test(errMsg)) {
+        throw new Error(errMsg);
+      }
+      throw new Error('Mira could not complete your request right now. Please tap Retry.');
+    }
+
+    if (!isEventStream || !res.body) {
+      if (!isJson) {
+        throw new Error(
+          'Mira received an unexpected response from the server instead of chat data. Please refresh or tap Retry.'
+        );
+      }
+
+      let data: any;
+      try {
+        data = await res.json();
+      } catch {
+        throw new Error('Mira received an unreadable response from the server. Please tap Retry.');
+      }
+
       if (Array.isArray(data.extractedFacts) && data.extractedFacts.length > 0) {
         mergeMiraFacts(data.extractedFacts);
       }
-      if (data.reply && typeof data.reply === 'string' && data.reply.trim().length > 0) {
-        return data.reply.trim();
+      let replyText = String(data.reply || '');
+      const crisisDetected = replyText.includes('[CRISIS_DETECTED]');
+      replyText = replyText.replace(/\[CRISIS_DETECTED\]\s*/g, '').trim();
+      return {
+        reply: replyText,
+        toolCalls: Array.isArray(data.toolCalls) ? data.toolCalls : [],
+        crisisDetectedFromImage: crisisDetected,
+        usedServer: true,
+      };
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let accumulated = '';
+    let collectedTools: Array<{ name: string; args: Record<string, any> }> = [];
+    let crisisDetected = false;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) continue;
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr) continue;
+
+        let evt: any;
+        try {
+          evt = JSON.parse(jsonStr);
+        } catch {
+          continue;
+        }
+
+        if (evt.type === 'delta' && typeof evt.text === 'string') {
+          accumulated += evt.text;
+          if (accumulated.includes('[CRISIS_DETECTED]')) {
+            crisisDetected = true;
+          }
+          const cleanVisible = accumulated.replace(/\[CRISIS_DETECTED\]\s*/g, '');
+          onDelta?.(evt.text, cleanVisible);
+        } else if (evt.type === 'tool_calls' && Array.isArray(evt.toolCalls)) {
+          collectedTools = evt.toolCalls;
+        } else if (evt.type === 'done') {
+          if (Array.isArray(evt.toolCalls) && evt.toolCalls.length > 0) {
+            collectedTools = evt.toolCalls;
+          }
+          if (Array.isArray(evt.extractedFacts) && evt.extractedFacts.length > 0) {
+            mergeMiraFacts(evt.extractedFacts);
+          }
+        } else if (evt.type === 'error') {
+          throw new Error(evt.error || 'Mira could not complete that response.');
+        }
       }
     }
-  } catch {
-    // Proceed to secondary Groq or local engine fallback
+
+    const finalReply = accumulated.replace(/\[CRISIS_DETECTED\]\s*/g, '').trim();
+    return {
+      reply: finalReply,
+      toolCalls: collectedTools,
+      crisisDetectedFromImage: crisisDetected,
+      usedServer: true,
+    };
+  } catch (err: any) {
+    if (signal?.aborted || timeoutController.signal.reason === 'USER_ABORT') {
+      return { reply: '', toolCalls: [], crisisDetectedFromImage: false, usedServer: true, aborted: true };
+    }
+    if (timeoutController.signal.reason === 'TIMEOUT' || err?.name === 'AbortError') {
+      throw new Error('The request timed out after 60 seconds. Please tap Retry to try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+    if (signal) {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+export async function sendToGroq(
+  messages: ChatMessage[],
+  userMessage: string,
+  profile: UserProfile,
+  emotion: string,
+  lang: string = 'en',
+  ventMode: boolean = false
+): Promise<string> {
+  const {
+    getSanctuarySummary,
+    mergeMiraFacts,
+    extractDeterministicFactsFromText,
+  } = await import('../utils/engagement');
+
+  // Always extract & merge deterministic memory facts on the client so Deep Memory Vault works on GitHub Pages too
+  const clientFacts = extractDeterministicFactsFromText(userMessage);
+  const memoryFacts = clientFacts.length > 0 ? mergeMiraFacts(clientFacts) : loadMiraMemory();
+  const profileWithMem: UserProfile = {
+    ...profile,
+    miraMemory: memoryFacts,
+  };
+
+  // 1. Primary: Call Server-Side Gemini ('gemini-4-hydrogen') via /api/mira/chat when running on full-stack server
+  if (!serverApiUnavailable) {
+    try {
+      const sanctuarySummary = getSanctuarySummary(profileWithMem);
+      const miraMode = typeof localStorage !== 'undefined' ? (localStorage.getItem('nm_mira_mode') || 'casual') : 'casual';
+      const abilityMode = typeof localStorage !== 'undefined' ? (localStorage.getItem('nm_mira_ability') || 'companion') : 'companion';
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 60000);
+
+      const res = await fetch('/api/mira/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: messages.slice(-16),
+          userMessage,
+          profile: profileWithMem,
+          emotion,
+          lang,
+          ventMode,
+          memoryFacts,
+          sanctuarySummary,
+          miraMode,
+          abilityMode,
+        }),
+        signal: controller.signal,
+      });
+
+      clearTimeout(timeoutId);
+
+      if (res.status === 404 || res.status === 405) {
+        serverApiUnavailable = true;
+      } else if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
+        const data = await res.json();
+        if (Array.isArray(data.extractedFacts) && data.extractedFacts.length > 0) {
+          mergeMiraFacts(data.extractedFacts);
+        }
+        if (data.reply && typeof data.reply === 'string' && data.reply.trim().length > 0) {
+          return data.reply.trim();
+        }
+      }
+    } catch {
+      // Proceed to secondary Groq or local engine fallback
+    }
   }
 
   // 2. Secondary: Call Groq if user configured a valid Groq key

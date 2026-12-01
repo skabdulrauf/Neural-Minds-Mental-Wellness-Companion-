@@ -16,6 +16,7 @@ import {
   openDirectionsGoogleMaps,
 } from '../services/location';
 import { INDIA_CRISIS_RESOURCES, INTERNATIONAL_CRISIS_RESOURCES } from '../utils/crisis';
+import { consumePendingMiraAction } from '../utils/appController';
 import InteractiveMap from './InteractiveMap';
 
 interface ProfessionalsViewProps {
@@ -72,11 +73,25 @@ export default function ProfessionalsView({ location, setLocation }: Professiona
   }, [searchNearby, setLocation]);
 
   useEffect(() => {
+    const pending = consumePendingMiraAction('professionals');
+    if (pending?.payload?.careFilter) {
+      setCategoryFilter(pending.payload.careFilter);
+    }
     if (!location) {
       autoDetectAndSearch();
     } else {
       searchNearby(location);
     }
+
+    const onMiraEvent = (e: Event) => {
+      const custom = e as CustomEvent<any>;
+      if (custom.detail?.targetView === 'professionals' && custom.detail?.payload?.careFilter) {
+        consumePendingMiraAction('professionals');
+        setCategoryFilter(custom.detail.payload.careFilter);
+      }
+    };
+    window.addEventListener('nm-mira-action', onMiraEvent);
+    return () => window.removeEventListener('nm-mira-action', onMiraEvent);
   }, []);
 
   // Merge live Google Places discoveries into the directory while preserving guaranteed entries
